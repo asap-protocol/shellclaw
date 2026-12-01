@@ -97,7 +97,8 @@ Use the paths printed by the installer when you run it from the terminal. For a 
 - `make static` — cppcheck on `src/` (requires cppcheck)
 - `make test-sanitize` — AddressSanitizer + UBSan full suite
 - `make coverage` — coverage report; fails if core < 80% (requires lcov)
-- CI enforces release binary < 2 MB; optional `asap-compliance` when the Python package is available
+- The gateway build requires libwebsockets, Brotli, and zlib. Make sure that `pkg-config` finds `libwebsockets`, `libbrotlidec`, and `zlib`.
+- CI enforces a release binary smaller than 2 MB. The ASAP validators and the official SDK tests must pass.
 - **Before opening a PR:** run `CI=true make clean && CI=true make test` (matches Linux CI with `-Werror`), or on a machine with the same apt deps as [.github/workflows/ci.yml](.github/workflows/ci.yml): `chmod +x scripts/ci-local.sh && ./scripts/ci-local.sh`
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for PR workflow, coding standards, and the pre-tag `gpio-mockup` release ritual.
