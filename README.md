@@ -125,7 +125,7 @@ The gateway keeps existing devices paired and accepts up to 16 devices.
 | Doc | Contents |
 |-----|----------|
 | [CONTRIBUTING.md](CONTRIBUTING.md) | PR process, coding standards, pre-tag rituals |
-| [CHANGELOG.md](CHANGELOG.md) | Release history v0.1.0 → v1.0.0 |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
 | [AGENTS.md](AGENTS.md) | Agent/coder quickstart |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | As-built module map and data flow |
 | [docs/JETSON_SIGNOFF.md](docs/JETSON_SIGNOFF.md) | On-device Jetson checklist (**known pending**, not a merge gate) |

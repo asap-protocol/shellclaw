@@ -615,7 +615,7 @@ static int test_signed_manifest_tamper_detection(void)
  * byte-identical to asap.crypto.signing.canonicalize(manifest) for the
  * stub-board, null-config case. This expected string was generated empirically
  * with the upstream asap-protocol 2.5.0 + jcs 0.2.1 reference (Manifest with
- * id=urn:asap:agent:shellclaw, name=ShellClaw, version=1.0.0, hardware
+ * id=urn:asap:agent:shellclaw, name=ShellClaw, version=1.0.2, hardware
  * class_=sbc model=stub io=[], inference modes=[cloud,local_cpu] with the
  * tinyllama local model, empty skills, endpoints.asap=...example.com/asap,
  * events=null, and the upstream default auth/sla/verification=null,
@@ -633,7 +633,7 @@ static const char EXPECTED_STUB_NULL_CANONICAL[] =
 	"hardware.\",\"endpoints\":{\"asap\":\"https://shellclaw.example.com/asap\","
 	"\"events\":null},\"id\":\"urn:asap:agent:shellclaw\",\"name\":\"ShellClaw\","
 	"\"sla\":null,\"supported_versions\":[\"2.2\"],\"ttl_seconds\":300,"
-	"\"verification\":null,\"version\":\"1.0.0\"}";
+	"\"verification\":null,\"version\":\"1.0.2\"}";
 
 static int test_signed_manifest_upstream_canonical_form(void)
 {

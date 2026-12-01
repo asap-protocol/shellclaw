@@ -4,6 +4,25 @@ All notable changes to ShellClaw are documented here. Format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-01
+
+### Fixed
+
+- The WebChat dashboard restores the paired device's conversation after a reload or gateway restart. The same browser tab keeps unsent drafts and displays assistant replies as text.
+- Operators can pair another device while existing devices stay connected.
+- The agent keeps conversation history when a summary is empty and completes turns that have no reply text.
+- Stored five-field cron schedules with trailing text keep their timing after an upgrade. Jobs stay pending when their delivery channel is offline.
+- Users can list, pause, resume, and delete jobs in the dashboard. The dashboard saves settings when `config.toml` ends without a line break.
+- Builds on macOS preserve the dashboard's JavaScript.
+- The ASAP gateway accepts compressed echo requests from the official SDK. Replies preserve the input values and the request ID.
+- The CLI reports failed turns. Reinstalling preserves model settings, and scheduled jobs continue to run with older systemd user services.
+- On older Linux kernels with Landlock, the sandbox protects files outside the workspace from truncation. Camera captures keep their full output path.
+- Incremental builds report the current release consistently in the CLI, gateway health endpoints, and signed manifest.
+
+### Known issue
+
+For local access, set `host = "127.0.0.1"` under `[gateway]`. On macOS and Ubuntu, `/health` can fail to respond after a restart with `host = "localhost"`.
+
 ## [1.0.1] - 2026-10-18
 
 ### Fixed
@@ -163,7 +182,8 @@ All notable changes to ShellClaw are documented here. Format follows [Keep a Cha
 - CLI and Telegram channels; Anthropic and OpenAI providers.
 - Shell, file, and web search tools; skill loading from markdown.
 
-[Unreleased]: https://github.com/asap-protocol/shellclaw/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/asap-protocol/shellclaw/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/asap-protocol/shellclaw/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/asap-protocol/shellclaw/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/asap-protocol/shellclaw/compare/v0.4.0...v1.0.0
 [0.4.0]: https://github.com/asap-protocol/shellclaw/compare/v0.3.0...v0.4.0
