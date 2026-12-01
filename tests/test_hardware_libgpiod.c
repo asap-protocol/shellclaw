@@ -84,6 +84,7 @@ static int gpio_mockup_present(void)
 	struct gpiod_chip *chip = gpiod_chip_open("/dev/gpiochip0");
 	const char *label;
 	struct gpiod_chip_info *info;
+	int is_mockup;
 	if (!chip)
 		return 0;
 	info = gpiod_chip_get_info(chip);
@@ -94,11 +95,10 @@ static int gpio_mockup_present(void)
 	label = gpiod_chip_info_get_name(info);
 	if (!label || strstr(label, "mockup") == NULL)
 		label = gpiod_chip_info_get_label(info);
+	is_mockup = label && strstr(label, "mockup") != NULL;
 	gpiod_chip_info_free(info);
 	gpiod_chip_close(chip);
-	if (!label)
-		return 0;
-	return strstr(label, "mockup") != NULL;
+	return is_mockup;
 }
 
 static int test_mockup_snapshot_output_readonly(void)
@@ -151,13 +151,16 @@ static int test_mockup_read_write(void)
 	ASSERT(hardware_libgpiod_init(&table) == 0);
 	ASSERT(hardware_gpio_mode(1, "output", errbuf, sizeof(errbuf)) == 0);
 	ASSERT(hardware_gpio_write(1, 1, errbuf, sizeof(errbuf)) == 0);
-	ASSERT(hardware_gpio_mode(1, "input", errbuf, sizeof(errbuf)) == 0);
 	ASSERT(hardware_gpio_read(1, &value, errbuf, sizeof(errbuf)) == 0);
 	ASSERT(value == 1);
 	ASSERT(hardware_gpio_write(1, 0, errbuf, sizeof(errbuf)) == 0);
 	ASSERT(hardware_gpio_read(1, &value, errbuf, sizeof(errbuf)) == 0);
 	ASSERT(value == 0);
+	/* The external pull sets the level after the line switches to input. */
+	ASSERT(hardware_gpio_mode(1, "input", errbuf, sizeof(errbuf)) == 0);
+	ASSERT(hardware_gpio_read(1, &value, errbuf, sizeof(errbuf)) == 0);
 	hardware_libgpiod_shutdown();
+	puts("test_hardware_libgpiod: gpio-mockup input and output passed");
 	return 0;
 }
 

@@ -6,8 +6,10 @@
 
 #include "gateway/routes.h"
 #include "gateway/routes_hardware.h"
+#include "gateway/routes_webchat.h"
 #include "gateway/http.h"
 #include "gateway/auth.h"
+#include "gateway/asap_http_body.h"
 #include "gateway/rate_limit.h"
 #include "channels/channel.h"
 #include "asap/manifest.h"
@@ -100,10 +102,18 @@ void json_error(char *buf, size_t size, int *status, int code, const char *msg)
 	}
 }
 
+static double gateway_uptime_seconds(const http_server_ctx_t *ctx)
+{
+	struct timespec now;
+	if (!ctx || clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return 0.0;
+	return (double)(now.tv_sec - ctx->started_at.tv_sec) +
+	       (double)(now.tv_nsec - ctx->started_at.tv_nsec) / 1e9;
+}
+
 static void handle_health(http_server_ctx_t *ctx, char *buf, size_t size, int *status)
 {
-	time_t now = time(NULL);
-	long uptime = (long)(now - ctx->start_time);
+	long uptime = (long)gateway_uptime_seconds(ctx);
 	cJSON *obj = cJSON_CreateObject();
 	if (!obj) { json_error(buf, size, status, 500, "Internal error"); return; }
 	cJSON_AddItemToObject(obj, "status", cJSON_CreateString("ok"));
@@ -467,8 +477,8 @@ static void handle_skill_create(const config_t *cfg, const char *body, size_t bo
 		json_error(buf, size, status, 500, "Failed to create skill");
 		return;
 	}
-	*status = 201;
 	json_response(buf, size, status, "{\"ok\":true}");
+	*status = 201;
 }
 
 static void handle_skill_update(const config_t *cfg, const char *name, const char *body, size_t body_len,
@@ -531,7 +541,17 @@ static void handle_memory_get(const char *query, int limit, char *buf, size_t si
 	}
 }
 
-static void handle_sessions_list(char *buf, size_t size, int *status)
+static int is_device_session(const char *id)
+{
+	return strncmp(id, WEBCHAT_DEVICE_PREFIX, sizeof(WEBCHAT_DEVICE_PREFIX) - 1) == 0;
+}
+
+static int can_access_session(const char *id, const char *device_session)
+{
+	return !is_device_session(id) || strcmp(id, device_session) == 0;
+}
+
+static void handle_sessions_list(const char *device_session, char *buf, size_t size, int *status)
 {
 	char *ids[64];
 	int n;
@@ -540,10 +560,16 @@ static void handle_sessions_list(char *buf, size_t size, int *status)
 	agent_unlock();
 	cJSON *arr = cJSON_CreateArray();
 	if (!arr) { json_error(buf, size, status, 500, "Internal error"); return; }
+	int listed_device = 0;
 	for (int i = 0; i < n; i++) {
-		cJSON_AddItemToArray(arr, cJSON_CreateString(ids[i]));
+		if (can_access_session(ids[i], device_session))
+			cJSON_AddItemToArray(arr, cJSON_CreateString(ids[i]));
+		if (strcmp(ids[i], device_session) == 0)
+			listed_device = 1;
 		free(ids[i]);
 	}
+	if (!listed_device && device_session[0] && webchat_store_has_history(device_session) == 1)
+		cJSON_AddItemToArray(arr, cJSON_CreateString(device_session));
 	char *s = cJSON_PrintUnformatted(arr);
 	cJSON_Delete(arr);
 	if (s) {
@@ -556,7 +582,20 @@ static void handle_sessions_list(char *buf, size_t size, int *status)
 
 static void handle_session_delete(const char *id, char *buf, size_t size, int *status)
 {
-	if (dispatch_delete_session(id) != 0) {
+	if (is_device_session(id)) {
+		agent_lock();
+		int rc = webchat_store_delete(id);
+		agent_unlock();
+		if (rc == WEBCHAT_DELETE_BUSY) {
+			json_error(buf, size, status, 409, "Wait for the current message before you delete this conversation");
+			return;
+		}
+		if (rc != 0) {
+			int code = rc == WEBCHAT_DELETE_NOT_FOUND ? 404 : 500;
+			json_error(buf, size, status, code, code == 404 ? "Session not found" : "Cannot delete the conversation");
+			return;
+		}
+	} else if (dispatch_delete_session(id) != 0) {
 		json_error(buf, size, status, 404, "Session not found");
 		return;
 	}
@@ -564,57 +603,134 @@ static void handle_session_delete(const char *id, char *buf, size_t size, int *s
 	json_response(buf, size, status, "{\"ok\":true}");
 }
 
-static void free_cron_job_rows(cron_job_row_t *rows, int n)
+enum { CRON_LEGACY_LIMIT = 64, CRON_PAGE_SIZE = 16 };
+
+/* The opaque key also identifies jobs that older gateways stored with an incomplete UTF-8 ID. */
+static void cron_encode_key(const char *id, char out[256])
 {
-	int i;
-	if (!rows || n <= 0) return;
-	for (i = 0; i < n; i++)
-		cron_job_row_free(&rows[i]);
+	static const char hex[] = "0123456789abcdef";
+	*out++ = '~';
+	for (const unsigned char *p = (const unsigned char *)id; *p; p++) {
+		*out++ = hex[*p >> 4];
+		*out++ = hex[*p & 15];
+	}
+	*out = 0;
 }
 
-static void handle_cron_list(char *buf, size_t size, int *status)
+static int cron_decode_key(const char *key, char id[128])
 {
-	cron_job_row_t *rows = calloc(64, sizeof(cron_job_row_t));
-	int n;
-	int i;
-	if (!rows) { json_error(buf, size, status, 500, "Out of memory"); return; }
-	agent_lock();
-	n = cron_job_list(rows, 64);
-	agent_unlock();
-	if (n < 0) {
-		free(rows);
-		json_error(buf, size, status, 500, "Internal error");
-		return;
+	static const char hex[] = "0123456789abcdef";
+	size_t n = strlen(key);
+	if (key[0] != '~' || n < 3 || n > 255 || n % 2 == 0) return -1;
+	for (size_t i = 1; i < n; i += 2) {
+		const char *hi = strchr(hex, key[i]), *lo = strchr(hex, key[i + 1]);
+		if (!hi || !lo) return -1;
+		*id = (char)((hi - hex) * 16 + (lo - hex));
+		if (!*id++) return -1;
 	}
-	cJSON *arr = cJSON_CreateArray();
-	if (!arr) {
-		free_cron_job_rows(rows, n);
-		free(rows);
-		json_error(buf, size, status, 500, "Internal error");
-		return;
-	}
-	for (i = 0; i < n; i++) {
-		cJSON *obj = cJSON_CreateObject();
-		if (!obj) {
-			free_cron_job_rows(rows, n);
-			free(rows);
-			cJSON_Delete(arr);
-			json_error(buf, size, status, 500, "Internal error");
-			return;
+	*id = 0;
+	return 0;
+}
+
+static int cron_id_is_utf8(const char *id)
+{
+	const unsigned char *p = (const unsigned char *)id;
+	while (*p) {
+		unsigned char lead = *p++;
+		if (lead < 0x80) continue;
+		if (lead < 0xc2 || lead > 0xf4) return 0;
+		unsigned count = lead < 0xe0 ? 1 : (lead < 0xf0 ? 2 : 3);
+		if ((lead == 0xe0 && *p < 0xa0) || (lead == 0xed && *p >= 0xa0) ||
+		    (lead == 0xf0 && *p < 0x90) || (lead == 0xf4 && *p >= 0x90)) return 0;
+		while (count--) {
+			if ((*p & 0xc0) != 0x80) return 0;
+			p++;
 		}
-		cJSON_AddItemToObject(obj, "id", cJSON_CreateString(rows[i].id));
-		cJSON_AddItemToObject(obj, "schedule", cJSON_CreateString(rows[i].schedule ? rows[i].schedule : ""));
-		cJSON_AddItemToObject(obj, "message", cJSON_CreateString(rows[i].message ? rows[i].message : ""));
-		cJSON_AddItemToObject(obj, "channel", cJSON_CreateString(rows[i].channel));
-		cJSON_AddItemToObject(obj, "recipient", cJSON_CreateString(rows[i].recipient));
-		cJSON_AddItemToObject(obj, "next_run", cJSON_CreateNumber((double)rows[i].next_run));
-		cJSON_AddItemToObject(obj, "enabled", cJSON_CreateBool(rows[i].enabled));
-		cJSON_AddItemToArray(arr, obj);
 	}
-	free_cron_job_rows(rows, n);
+	return 1;
+}
+
+static cJSON *cron_list_item(const cron_job_row_t *row, const char *delivery_state)
+{
+	cJSON *obj = cJSON_CreateObject();
+	char key[256];
+	cron_encode_key(row->id, key);
+	if (obj && cJSON_AddStringToObject(obj, "id", cron_id_is_utf8(row->id) ? row->id : key) &&
+	    (!delivery_state || cJSON_AddStringToObject(obj, "key", key)) &&
+	    cJSON_AddStringToObject(obj, delivery_state ? "schedule_preview" : "schedule", row->schedule) &&
+	    cJSON_AddStringToObject(obj, delivery_state ? "message_preview" : "message", row->message) &&
+	    cJSON_AddStringToObject(obj, "channel", row->channel) &&
+	    cJSON_AddStringToObject(obj, "recipient", row->recipient) &&
+	    cJSON_AddNumberToObject(obj, "next_run", (double)row->next_run) &&
+	    cJSON_AddBoolToObject(obj, "enabled", row->enabled) &&
+	    (!delivery_state || cJSON_AddStringToObject(obj, "delivery_status", delivery_state)))
+		return obj;
+	cJSON_Delete(obj);
+	return NULL;
+}
+
+static void handle_cron_list(const char *after, char *buf, size_t size, int *status)
+{
+	int limit = after ? CRON_PAGE_SIZE : CRON_LEGACY_LIMIT;
+	cron_job_row_t *rows = calloc((size_t)limit + 1, sizeof(*rows));
+	cJSON *root = NULL, *jobs;
+	char *serialized = NULL;
+	int n = 0;
+	const char *states[CRON_PAGE_SIZE];
+	if (!rows) goto fail;
+	agent_lock();
+	n = after ? cron_job_list_previews(after, rows, limit + 1) : cron_job_list(rows, limit + 1);
+	if (after)
+		for (int i = 0; i < n && i < limit; i++)
+			states[i] = cron_job_delivery_state(&rows[i]);
+	agent_unlock();
+	if (n < 0) goto fail;
+	if (!after && n > limit) goto too_large;
+	if (after) {
+		char next[256];
+		if (n > limit) cron_encode_key(rows[limit - 1].id, next);
+		root = cJSON_CreateObject();
+		jobs = root ? cJSON_AddArrayToObject(root, "jobs") : NULL;
+		if (!jobs || !(n > limit ? cJSON_AddStringToObject(root, "next_after", next)
+					 : cJSON_AddNullToObject(root, "next_after"))) goto fail;
+	} else {
+		root = jobs = cJSON_CreateArray();
+		if (!jobs) goto fail;
+	}
+	for (int i = 0; i < n && i < limit; i++) {
+		cJSON *item = cron_list_item(&rows[i], after ? states[i] : NULL);
+		if (!item) goto fail;
+		cJSON_AddItemToArray(jobs, item);
+	}
+	serialized = cJSON_PrintUnformatted(root);
+	if (!serialized) goto fail;
+	if (strlen(serialized) >= size) goto too_large;
+	json_response(buf, size, status, serialized);
+	goto done;
+too_large:
+	json_error(buf, size, status, 413, "Use /api/cron/page to read the jobs in pages.");
+	goto done;
+fail:
+	json_error(buf, size, status, 500, "Cannot read the jobs.");
+done:
+	free(serialized);
+	cJSON_Delete(root);
+	for (int i = 0; i < n; i++) cron_job_row_free(&rows[i]);
 	free(rows);
-	json_print_to_buf(arr, buf, size, status);
-	cJSON_Delete(arr);
+}
+
+static void handle_cron_preview(const char *body, size_t body_len, char *buf, size_t size, int *status)
+{
+	cJSON *root = body ? cJSON_ParseWithLength(body, body_len) : NULL;
+	const char *schedule = cJSON_GetStringValue(cJSON_GetObjectItem(root, "schedule"));
+	long long next;
+	if (!schedule || cron_parse_next_run(schedule, (long long)time(NULL), &next) != 0) {
+		json_error(buf, size, status, 400, "Invalid schedule or no match in the search period.");
+	} else {
+		snprintf(buf, size, "{\"next_run\":%lld}", next);
+		*status = 200;
+	}
+	cJSON_Delete(root);
 }
 
 static void handle_cron_create(const char *body, size_t body_len, char *buf, size_t size, int *status)
@@ -632,9 +748,14 @@ static void handle_cron_create(const char *body, size_t body_len, char *buf, siz
 	cJSON *channel = cJSON_GetObjectItem(root, "channel");
 	cJSON *recipient = cJSON_GetObjectItem(root, "recipient");
 	char id[128];
-	if (cJSON_IsString(id_node) && id_node->valuestring[0])
-		snprintf(id, sizeof(id), "%.127s", id_node->valuestring);
-	else
+	if (cJSON_IsString(id_node) && id_node->valuestring[0]) {
+		if (strlen(id_node->valuestring) >= sizeof(id) || !cron_id_is_utf8(id_node->valuestring)) {
+			cJSON_Delete(root);
+			json_error(buf, size, status, 400, "Job IDs must use UTF-8 and fit in 127 bytes.");
+			return;
+		}
+		memcpy(id, id_node->valuestring, strlen(id_node->valuestring) + 1);
+	} else
 		id[0] = '\0';
 	const char *ch = (channel && cJSON_IsString(channel)) ? channel->valuestring : NULL;
 	const char *rec = (recipient && cJSON_IsString(recipient)) ? recipient->valuestring : NULL;
@@ -678,8 +799,12 @@ static void handle_cron_toggle(const char *id, char *buf, size_t size, int *stat
 {
 	int rc;
 	agent_lock();
-	rc = cron_job_toggle(id);
+	rc = cron_toggle_job(id);
 	agent_unlock();
+	if (rc == CRON_INVALID_DESTINATION) {
+		json_error(buf, size, status, 409, "Cannot resume a job with an invalid destination");
+		return;
+	}
 	if (rc != 0) {
 		json_error(buf, size, status, 404, "Job not found");
 		return;
@@ -688,34 +813,24 @@ static void handle_cron_toggle(const char *id, char *buf, size_t size, int *stat
 	json_response(buf, size, status, "{\"ok\":true}");
 }
 
-/** Build a minimal JSON-RPC 2.0 error response into @p buf. */
-static void jsonrpc_error(char *buf, size_t size, int *status,
-	int http_code, int rpc_code, const char *msg)
+static void write_asap_error(char *buf, size_t size, int *status, int http_code,
+	cJSON *error, const asap_request_wire_t *wire)
 {
-	cJSON *obj;
-	cJSON *err;
-	char *s;
-	if (!buf || size == 0 || !status) return;
+	char *json = asap_jsonrpc_print_response(error, wire);
+	cJSON_Delete(error);
 	*status = http_code;
-	obj = cJSON_CreateObject();
-	if (!obj) { snprintf(buf, size, "{\"error\":{\"code\":%d}}", rpc_code); return; }
-	cJSON_AddStringToObject(obj, "jsonrpc", "2.0");
-	cJSON_AddNullToObject(obj, "id");
-	err = cJSON_CreateObject();
-	if (err) {
-		cJSON_AddNumberToObject(err, "code", (double)rpc_code);
-		cJSON_AddStringToObject(err, "message", msg ? msg : "error");
-		cJSON_AddItemToObject(obj, "error", err);
-	}
-	s = cJSON_PrintUnformatted(obj);
-	cJSON_Delete(obj);
-	if (s) {
-		size_t len = strlen(s);
-		if (len >= size) len = size - 1;
-		memcpy(buf, s, len);
-		buf[len] = '\0';
-		free(s);
-	}
+	if (json && strlen(json) < size)
+		memcpy(buf, json, strlen(json) + 1);
+	else
+		snprintf(buf, size, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,"
+			"\"message\":\"Cannot serialize response\"},\"id\":null}");
+	free(json);
+}
+
+static void jsonrpc_error(char *buf, size_t size, int *status,
+	int http_code, int rpc_code, const char *msg, const asap_request_wire_t *wire)
+{
+	write_asap_error(buf, size, status, http_code, asap_jsonrpc_error(rpc_code, msg, NULL), wire);
 }
 
 static void handle_asap_log_get(char *buf, size_t size, int *status)
@@ -787,7 +902,8 @@ static void asap_ctx_bind_bootstrap(asap_server_ctx_t *asap_ctx, const config_t 
  * Takes ownership of @p resp_json.
  * @return 0 if copied, -1 if rejected as too large.
  */
-static int write_asap_jsonrpc(char *buf, size_t size, int *status, char *resp_json)
+static int write_asap_jsonrpc(char *buf, size_t size, int *status, char *resp_json,
+	const asap_request_wire_t *wire)
 {
 	size_t rlen;
 	rlen = strlen(resp_json);
@@ -797,7 +913,7 @@ static int write_asap_jsonrpc(char *buf, size_t size, int *status, char *resp_js
 			"ASAP response length %zu exceeds gateway buffer %zu",
 			rlen, size);
 		free(resp_json);
-		jsonrpc_error(buf, size, status, 500, -32603, too_big);
+		jsonrpc_error(buf, size, status, wire->sdk_wire ? 200 : 500, -32603, too_big, wire);
 		return -1;
 	}
 	*status = 200;
@@ -807,30 +923,46 @@ static int write_asap_jsonrpc(char *buf, size_t size, int *status, char *resp_js
 	return 0;
 }
 
-static void handle_asap(http_server_ctx_t *ctx, const char *client_ip,
+static void handle_asap(http_server_ctx_t *ctx, struct lws *wsi, const char *client_ip,
 	const char *body, size_t body_len, char *buf, size_t size, int *status)
 {
 	asap_envelope_t in;
 	asap_envelope_t out;
 	asap_server_ctx_t asap_ctx;
+	asap_request_wire_t wire;
 	cJSON *parse_err = NULL;
 	char err_msg[256];
-	char *resp_json;
 	char *snippet;
 	int rc;
-	(void)body_len;
 	if (rate_limit_asap(client_ip, time(NULL))) {
-		jsonrpc_error(buf, size, status, 429, -32000, "rate limit exceeded");
+		jsonrpc_error(buf, size, status, 429, -32000, "rate limit exceeded", NULL);
 		return;
 	}
+	char *decoded = NULL;
+	size_t decoded_len;
+	int decode_status = asap_http_body_decode(wsi, body, body_len, &decoded, &decoded_len);
+	if (decode_status != 0) {
+		const char *message = "Cannot decode request body";
+		if (decode_status == 413)
+			message = "Decoded request body too large";
+		else if (decode_status == 415)
+			message = "Unsupported Content-Encoding";
+		jsonrpc_error(buf, size, status, decode_status,
+			decode_status == 500 ? -32603 : -32700, message, NULL);
+		return;
+	}
+	body = decoded ? decoded : body;
 	asap_envelope_init(&in);
-	rc = asap_envelope_parse(body, &in, &parse_err);
+	if (!body || memchr(body, '\0', decoded_len)) {
+		jsonrpc_error(buf, size, status, 400, -32700, "Parse error", NULL);
+		free(decoded);
+		return;
+	}
+	rc = asap_envelope_parse_request(body, &in, &parse_err, &wire);
 	if (rc != 0) {
-		char *err_str = parse_err ? cJSON_PrintUnformatted(parse_err) : NULL;
-		cJSON_Delete(parse_err);
+		write_asap_error(buf, size, status, wire.sdk_wire ? 200 : 400, parse_err, &wire);
 		asap_envelope_clear(&in);
-		jsonrpc_error(buf, size, status, 400, -32700, err_str ? err_str : "parse error");
-		free(err_str);
+		free(decoded);
 		return;
 	}
 	snippet = in.payload ? cJSON_PrintUnformatted(in.payload) : NULL;
@@ -844,26 +976,26 @@ static void handle_asap(http_server_ctx_t *ctx, const char *client_ip,
 		asap_envelope_init(&out);
 		rc = asap_server_handle(&in, &out, &asap_ctx, err_msg, sizeof err_msg);
 	}
-	asap_envelope_clear(&in);
 	if (rc != 0) {
-		asap_envelope_clear(&out);
-		jsonrpc_error(buf, size, status, 400, rc, err_msg[0] ? err_msg : "handler error");
-		return;
+		int http_status = wire.sdk_wire && rc != ASAP_SERVER_RPC_SENDER_UNTRUSTED ? 200 : 400;
+		jsonrpc_error(buf, size, status, http_status, rc,
+			err_msg[0] ? err_msg : "Handler error", &wire);
+	} else {
+		cJSON *response = asap_envelope_to_jsonrpc(&out, NULL);
+		char *resp_json = asap_jsonrpc_print_response(response, &wire);
+		cJSON_Delete(response);
+		if (!resp_json) {
+			jsonrpc_error(buf, size, status, wire.sdk_wire ? 200 : 500, -32603,
+				"Cannot serialize response", &wire);
+		} else if (write_asap_jsonrpc(buf, size, status, resp_json, &wire) == 0) {
+			snippet = cJSON_PrintUnformatted(out.payload);
+			asap_log_append_out(out.payload_type, out.id, snippet);
+			free(snippet);
+		}
 	}
-	resp_json = asap_envelope_to_jsonrpc_string(&out, NULL);
-	if (!resp_json) {
-		asap_envelope_clear(&out);
-		jsonrpc_error(buf, size, status, 500, -32603, "failed to serialize response");
-		return;
-	}
-	if (write_asap_jsonrpc(buf, size, status, resp_json) != 0) {
-		asap_envelope_clear(&out);
-		return;
-	}
-	snippet = out.payload ? cJSON_PrintUnformatted(out.payload) : NULL;
-	asap_log_append_out(out.payload_type, out.id, snippet);
-	free(snippet);
+	asap_envelope_clear(&in);
 	asap_envelope_clear(&out);
+	free(decoded);
 }
 
 static void handle_well_known(http_server_ctx_t *ctx, const char *uri, int uri_len,
@@ -896,8 +1028,12 @@ static void handle_well_known(http_server_ctx_t *ctx, const char *uri, int uri_l
 		return;
 	}
 	if (uri_exact_eq(uri, uri_len, "/.well-known/asap/health")) {
-		*status = 200;
-		json_response(buf, size, status, manifest_health_json());
+		char *json = manifest_health_json(ctx ? ctx->cfg : NULL, gateway_uptime_seconds(ctx));
+		if (!json || strlen(json) >= size)
+			json_error(buf, size, status, 500, "Internal error");
+		else
+			json_response(buf, size, status, json);
+		free(json);
 		return;
 	}
 	json_error(buf, size, status, 404, "Not found");
@@ -1042,8 +1178,14 @@ int dispatch_route(http_server_ctx_t *ctx, struct lws *wsi, int method,
 		handle_memory_get(qbuf[0] ? qbuf : NULL, limit, buf, size, status);
 		return 0;
 	}
+	if (uri_exact_eq(uri, uri_len, WEBCHAT_ROUTE)) {
+		handle_webchat(wsi, method, body, body_len, buf, size, status);
+		return 0;
+	}
 	if (uri_exact_eq(uri, uri_len, "/api/sessions")) {
-		if (method == HTTP_GET) handle_sessions_list(buf, size, status);
+		char session[WEBCHAT_SESSION_SIZE] = {0};
+		webchat_request_session(wsi, session);
+		if (method == HTTP_GET) handle_sessions_list(session, buf, size, status);
 		else json_error(buf, size, status, 405, "Method not allowed");
 		return 0;
 	}
@@ -1054,13 +1196,52 @@ int dispatch_route(http_server_ctx_t *ctx, struct lws *wsi, int method,
 			json_error(buf, size, status, 404, "Not found");
 			return 0;
 		}
-		handle_session_delete(id, buf, size, status);
+		char session[WEBCHAT_SESSION_SIZE] = {0};
+		webchat_request_session(wsi, session);
+		if (can_access_session(id, session)) handle_session_delete(id, buf, size, status);
+		else json_error(buf, size, status, 404, "Session not found");
 		return 0;
 	}
 	if (uri_exact_eq(uri, uri_len, "/api/cron")) {
-		if (method == HTTP_GET) handle_cron_list(buf, size, status);
+		if (method == HTTP_GET) handle_cron_list(NULL, buf, size, status);
 		else if (method == HTTP_POST) handle_cron_create(body, body_len, buf, size, status);
 		else json_error(buf, size, status, 405, "Method not allowed");
+		return 0;
+	}
+	if (method == HTTP_POST && uri_exact_eq(uri, uri_len, "/api/cron/preview")) {
+		handle_cron_preview(body, body_len, buf, size, status);
+		return 0;
+	}
+	if (method == HTTP_GET && uri_exact_eq(uri, uri_len, "/api/cron/page")) {
+		char after[512] = "";
+		int n = -1;
+		if (wsi && lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_URI_ARGS) >= (int)sizeof(after) - 1) {
+			json_error(buf, size, status, 400, "The page cursor is too long.");
+			return 0;
+		}
+		if (wsi) n = lws_get_urlarg_by_name_safe(wsi, "after=", after, sizeof(after));
+		char id[128];
+		int encoded = n > 0 && after[0] == '~';
+		if ((n >= 0 && strlen(after) != (size_t)n) || (encoded ? cron_decode_key(after, id) != 0 : n >= 128))
+			json_error(buf, size, status, 400, "Invalid page cursor.");
+		else
+			handle_cron_list(n < 0 ? "" : (encoded ? id : after), buf, size, status);
+		return 0;
+	}
+	if (uri_has_prefix(uri, uri_len, "/api/cron/job/~")) {
+		char key[256], id[128];
+		const char *prefix = "/api/cron/job/";
+		if (extract_path_param(uri, uri_len, prefix, key, sizeof(key)) != 0 || cron_decode_key(key, id) != 0) {
+			json_error(buf, size, status, 400, "Invalid job key.");
+			return 0;
+		}
+		size_t end = strlen(prefix) + strlen(key);
+		if (method == HTTP_DELETE && end == (size_t)uri_len)
+			handle_cron_delete(id, buf, size, status);
+		else if (method == HTTP_POST && (size_t)uri_len == end + 7 && memcmp(uri + end, "/toggle", 7) == 0)
+			handle_cron_toggle(id, buf, size, status);
+		else
+			json_error(buf, size, status, 405, "Method not allowed");
 		return 0;
 	}
 	if (uri_has_prefix(uri, uri_len, "/api/cron/")) {
@@ -1095,7 +1276,7 @@ int dispatch_route(http_server_ctx_t *ctx, struct lws *wsi, int method,
 	if (uri_exact_eq(uri, uri_len, "/asap") && method == HTTP_POST) {
 		char client_ip[64] = {0};
 		lws_get_peer_simple(wsi, client_ip, sizeof client_ip);
-		handle_asap(ctx, client_ip, body, body_len, buf, size, status);
+		handle_asap(ctx, wsi, client_ip, body, body_len, buf, size, status);
 		return 0;
 	}
 	json_error(buf, size, status, 404, "Not found");

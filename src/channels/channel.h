@@ -7,6 +7,7 @@
 #define SHELLCLAW_CHANNEL_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,7 @@ typedef struct channel_incoming_msg {
 	char *text;                 /**< Message text (may be empty for photo-only) */
 	channel_attachment_t *attachments;
 	size_t attachments_count;
+	int64_t turn_seq;           /**< Persistent turn sequence, or 0 if absent. */
 } channel_incoming_msg_t;
 
 /** Clear and free incoming message fields. Safe to call repeatedly or on zeroed. */
@@ -96,6 +98,9 @@ int channel_send_chunked(const char *text, size_t max_bytes,
                          channel_chunk_post_fn post, void *ctx,
                          channel_chunk_fail_t *fail);
 
+/** Poll result when the channel can no longer receive input. */
+#define CHANNEL_POLL_CLOSED 2
+
 /**
  * Channel vtable: init, poll, send, cleanup. CLI and Telegram implement this.
  */
@@ -107,7 +112,7 @@ typedef struct channel {
 	 * Poll for incoming message. Block up to timeout_ms.
 	 * @param out       Filled on success; caller must channel_incoming_msg_clear().
 	 * @param timeout_ms Max wait in milliseconds.
-	 * @return 1 if message received, 0 if timeout/no message, -1 on error.
+	 * @return 1 for a message, 0 for no message, CHANNEL_POLL_CLOSED for closed input, or -1 on error.
 	 */
 	int (*poll)(channel_incoming_msg_t *out, int timeout_ms);
 	/**
@@ -122,6 +127,8 @@ typedef struct channel {
 	            const channel_attachment_t *attachments, size_t att_count);
 	/** Release channel resources. */
 	void (*cleanup)(void);
+	/** Optional. Reply to a specific incoming message. Return 0 on success. */
+	int (*reply)(const channel_incoming_msg_t *msg, const char *text);
 } channel_t;
 
 #define MAX_REGISTERED_CHANNELS 8

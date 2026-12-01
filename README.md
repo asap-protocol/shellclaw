@@ -48,20 +48,73 @@ ShellClaw is **not another OpenClaw clone** in a different language. It is a **h
 
 **Build:** `make shellclaw` → binary at `build/shellclaw`. `make test` → builds and runs all tests in `build/`.
 
-**Run:** `./build/shellclaw`
+### First run
+
+On Linux, run the installer as your user.
+
+```bash
+make shellclaw
+./scripts/install.sh
+```
+
+The installer places the binary in `~/.local/bin` and creates the configuration in `~/.shellclaw`.
+If you install without the Linux script, create the configuration files yourself.
+```bash
+install -d -m 0700 "$HOME/.shellclaw"
+install -m 0600 config.example.toml "$HOME/.shellclaw/config.toml"
+install -m 0600 .env.example "$HOME/.shellclaw/.env"
+```
+
+Edit `~/.shellclaw/config.toml` to select your model. For the default Anthropic model, set `ANTHROPIC_API_KEY` in `~/.shellclaw/.env`.
+Use plain variable assignments so that Bash and systemd can both read the file.
+
+The terminal reads variables from the process environment. Source only the private file that you created and trust.
+
+```bash
+(
+    set -a
+    . "$HOME/.shellclaw/.env"
+    set +a
+    "$HOME/.local/bin/shellclaw" -m "Reply with hello."
+)
+```
+
+If you used the manual steps, use `./build/shellclaw` in the last command.
+
+### Linux user service
+
+After you configure a provider, start the service. systemd reads the same `~/.shellclaw/.env` file.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now shellclaw.service
+```
+
+To change the install paths, set `SHELLCLAW_INSTALL_BIN` or `SHELLCLAW_HOME` before you run the installer.
+Use the paths printed by the installer when you run it from the terminal. For a custom configuration directory, pass `--config` with the full `config.toml` path.
 
 **Quality checks:**
 - `make static` — cppcheck on `src/` (requires cppcheck)
 - `make test-sanitize` — AddressSanitizer + UBSan full suite
 - `make coverage` — coverage report; fails if core < 80% (requires lcov)
-- CI enforces release binary < 2 MB; optional `asap-compliance` when the Python package is available
+- The gateway build requires libwebsockets, Brotli, and zlib. Make sure that `pkg-config` finds `libwebsockets`, `libbrotlidec`, and `zlib`.
+- CI enforces a release binary smaller than 2 MB. The ASAP validators and the official SDK tests must pass.
 - **Before opening a PR:** run `CI=true make clean && CI=true make test` (matches Linux CI with `-Werror`), or on a machine with the same apt deps as [.github/workflows/ci.yml](.github/workflows/ci.yml): `chmod +x scripts/ci-local.sh && ./scripts/ci-local.sh`
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for PR workflow, coding standards, and the pre-tag `gpio-mockup` release ritual.
 
-**Configuration:** copy [`config.example.toml`](config.example.toml) to `~/.shellclaw/config.toml` and [`.env.example`](.env.example) to `.env`. Phase 3+ keys (ASAP, sandbox, gateway) and the Jetson `[hardware]` block are documented there. Install **libwebsockets** (`pkg-config` must find it) to build the gateway and run `GATEWAY=1 make test_gateway_http`.
+[`config.example.toml`](config.example.toml) documents the configuration keys.
+Install libwebsockets to build the gateway and run `GATEWAY=1 make test_gateway_http`.
+Make sure that `pkg-config` can find libwebsockets.
 
 **Jetson install (v1.0):** `./scripts/install.sh`, `./scripts/build_llama_jetson.sh`, `./scripts/download_model.sh phi3` — details in [`docs/HARDWARE_JETSON.md`](docs/HARDWARE_JETSON.md) and [`docs/LOCAL_INFERENCE.md`](docs/LOCAL_INFERENCE.md).
+
+**Pair another device.** On the gateway host, confirm that the new device needs access.
+Send `SIGUSR1` to the running gateway with `kill -USR1 <pid>`.
+For the systemd user service, run `systemctl --user kill --kill-whom=main --signal=SIGUSR1 shellclaw.service`.
+Read the new code in the gateway console or service journal.
+Enter the code on the Pair page within five minutes. The code expires after one use or a gateway restart.
+The gateway keeps existing devices paired and accepts up to 16 devices.
 
 **WebSocket authentication.** Pair with the gateway before opening `/ws`. For a browser client, offer both `ws` and `bearer.<pairing-token>` as subprotocols. The gateway selects `ws` and reads the token from the other entry. For a native client, offer `ws` and send the token in `Authorization: Bearer <pairing-token>`.
 
@@ -72,7 +125,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for PR workflow, coding standards, and th
 | Doc | Contents |
 |-----|----------|
 | [CONTRIBUTING.md](CONTRIBUTING.md) | PR process, coding standards, pre-tag rituals |
-| [CHANGELOG.md](CHANGELOG.md) | Release history v0.1.0 → v1.0.0 |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
 | [AGENTS.md](AGENTS.md) | Agent/coder quickstart |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | As-built module map and data flow |
 | [docs/JETSON_SIGNOFF.md](docs/JETSON_SIGNOFF.md) | On-device Jetson checklist (**known pending**, not a merge gate) |

@@ -11,6 +11,7 @@
 #include "core/config.h"
 #include "core/version.h"
 #include "cJSON.h"
+#include "sqlite3.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -644,6 +645,17 @@ static int test_api_config_401_malformed_auth(void)
 	return 0;
 }
 
+static int asap_rpc_id_is(const char *body, const char *expected_json)
+{
+	cJSON *root = cJSON_Parse(body);
+	cJSON *expected = cJSON_Parse(expected_json);
+	int matches = cJSON_Compare(cJSON_GetObjectItemCaseSensitive(root, "id"), expected, 1);
+
+	cJSON_Delete(root);
+	cJSON_Delete(expected);
+	return matches;
+}
+
 static int test_asap_invalid_body(void)
 {
 	long code;
@@ -653,6 +665,7 @@ static int test_asap_invalid_body(void)
 	ASSERT(code == 400);
 	ASSERT(body != NULL);
 	ASSERT(strstr(body, "error") != NULL);
+	ASSERT(asap_rpc_id_is(body, "null"));
 	free(body);
 	return 0;
 }
@@ -661,11 +674,14 @@ static int test_asap_missing_fields(void)
 {
 	long code;
 	char *body = NULL;
-	int r = http_post(gw_url("/asap"), "{\"jsonrpc\":\"2.0\"}", &code, &body);
+	int r = http_post(gw_url("/asap"),
+		"{\"jsonrpc\":\"2.0\",\"method\":\"asap.send\","
+		"\"params\":{},\"id\":\"qa-missing-fields\"}", &code, &body);
 	ASSERT(r == 0);
 	ASSERT(code == 400);
 	ASSERT(body != NULL);
 	ASSERT(strstr(body, "error") != NULL);
+	ASSERT(asap_rpc_id_is(body, "\"qa-missing-fields\""));
 	free(body);
 	return 0;
 }
@@ -768,6 +784,7 @@ static int test_asap_task_request(void)
 	ASSERT(asap_http_is(code, 200, body));
 	ASSERT(body != NULL);
 	ASSERT(asap_result_payload_type_is(body, "task.response"));
+	ASSERT(asap_rpc_id_is(body, "42"));
 	free(body);
 	return 0;
 }
@@ -802,6 +819,7 @@ static int test_asap_mcp_unknown_tool(void)
 	ASSERT(code == 400);
 	ASSERT(body != NULL);
 	ASSERT(asap_error_code_is(body, -32001));
+	ASSERT(asap_rpc_id_is(body, "42"));
 	free(body);
 	return 0;
 }
@@ -905,6 +923,7 @@ static int test_asap_rejects_oversized_response(const char *token)
 	ASSERT(parsed != NULL);
 	cJSON_Delete(parsed);
 	ASSERT(asap_error_code_is(body, -32603));
+	ASSERT(asap_rpc_id_is(body, "42"));
 	ASSERT(strstr(body, "exceeds gateway buffer") != NULL);
 	free(body);
 	if (token && token[0]) {
@@ -1020,9 +1039,21 @@ static int test_health_wellknown(void)
 	ASSERT(r == 0);
 	ASSERT(code == 200);
 	ASSERT(body != NULL);
-	ASSERT(strstr(body, "status") != NULL);
-	ASSERT(strstr(body, "ok") != NULL);
+	cJSON *json = cJSON_Parse(body);
 	free(body);
+	ASSERT(json != NULL);
+	const char *status = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "status"));
+	const char *agent = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "agent_id"));
+	const char *version = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "version"));
+	const char *asap_version = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "asap_version"));
+	cJSON *uptime = cJSON_GetObjectItemCaseSensitive(json, "uptime_seconds");
+	int valid = status && strcmp(status, "healthy") == 0 &&
+		agent && strcmp(agent, "urn:asap:agent:shellclaw-gateway-test") == 0 &&
+		version && strcmp(version, SHELLCLAW_RELEASE_VERSION) == 0 &&
+		asap_version && strcmp(asap_version, "2.1.0") == 0 &&
+		cJSON_IsNumber(uptime) && uptime->valuedouble >= 0.0;
+	cJSON_Delete(json);
+	ASSERT(valid);
 	return 0;
 }
 
@@ -1261,7 +1292,7 @@ static int test_api_skill_create_delete(const char *token)
 		"{\"name\":\"test_integration_skill\",\"content\":\"# Test skill for integration\"}",
 		&code, &body);
 	ASSERT(r == 0);
-	ASSERT(code == 200 || code == 201);
+	ASSERT(code == 201);
 	free(body);
 	body = NULL;
 	r = http_get_auth(gw_url("/api/skills/test_integration_skill"), token, &code, &body);
@@ -1362,6 +1393,124 @@ static int test_api_cron_list(const char *token)
 	return 0;
 }
 
+static int test_api_cron_pages(const char *token)
+{
+	char message[6001], json[6500], path[512], cursor[256] = "";
+	char *body = NULL;
+	long status;
+	int seen = 0;
+	memset(message, 'a', sizeof(message) - 1);
+	message[sizeof(message) - 1] = '\0';
+	for (int i = 0; i < 67; i++) {
+		snprintf(json, sizeof(json),
+			"{\"id\":\"qa-%03d\",\"schedule\":\"interval:86400\",\"message\":\"%s\"}",
+			i, i < 12 ? message : "note");
+		ASSERT(http_post_auth(gw_url("/api/cron"), token, json, &status, &body) == 0);
+		ASSERT(status == 201);
+		free(body);
+		if (i == 11 || i == 66) {
+			ASSERT(http_get_auth(gw_url("/api/cron"), token, &status, &body) == 0);
+			cJSON *error = cJSON_Parse(body);
+			ASSERT(status == 413 && cJSON_IsString(cJSON_GetObjectItem(error, "error")));
+			cJSON_Delete(error);
+			free(body);
+		}
+	}
+	do {
+		snprintf(path, sizeof(path), "/api/cron/page?after=%s", cursor);
+		ASSERT(http_get_auth(gw_url(path), token, &status, &body) == 0);
+		cJSON *page = cJSON_Parse(body);
+		cJSON *jobs = cJSON_GetObjectItem(page, "jobs");
+		ASSERT(status == 200 && cJSON_IsArray(jobs));
+		ASSERT(cJSON_GetArraySize(jobs) > 0 && cJSON_GetArraySize(jobs) <= 16);
+		cJSON *job;
+		cJSON_ArrayForEach(job, jobs) {
+			char expected[32];
+			snprintf(expected, sizeof(expected), "qa-%03d", seen++);
+			ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(job, "id")), expected) == 0);
+			ASSERT(cJSON_IsString(cJSON_GetObjectItem(job, "message_preview")));
+		}
+		cJSON *next = cJSON_GetObjectItem(page, "next_after");
+		ASSERT(cJSON_IsNull(next) || cJSON_IsString(next));
+		snprintf(cursor, sizeof(cursor), "%s", cJSON_IsString(next) ? next->valuestring : "");
+		cJSON_Delete(page);
+		free(body);
+	} while (cursor[0] && seen < 68);
+	ASSERT(seen == 67 && !cursor[0]);
+	for (int i = 0; i < seen; i++) {
+		snprintf(path, sizeof(path), "/api/cron/qa-%03d", i);
+		ASSERT(http_delete_auth(gw_url(path), token, &status, &body) == 0 && status == 200);
+		free(body);
+	}
+	return 0;
+}
+
+static int test_cron_job_id_bytes(const char *token)
+{
+	char id[132], json[320], path[320], *body = NULL;
+	long status;
+	memset(id, 'x', 125);
+	memcpy(id + 125, "é", sizeof("é"));
+	id[0] = '/';
+	snprintf(json, sizeof(json), "{\"id\":\"%s\",\"schedule\":\"interval:86400\",\"message\":\"note\"}", id);
+	ASSERT(http_post_auth(gw_url("/api/cron"), token, json, &status, &body) == 0 && status == 201);
+	free(body);
+	ASSERT(http_get_auth(gw_url("/api/cron/page"), token, &status, &body) == 0 && status == 200);
+	cJSON *page = cJSON_Parse(body);
+	cJSON *job = cJSON_GetArrayItem(cJSON_GetObjectItem(page, "jobs"), 0);
+	const char *key = cJSON_GetStringValue(cJSON_GetObjectItem(job, "key"));
+	const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(job, "id"));
+	ASSERT(name && !strcmp(name, id) && key && strlen(key) == 255);
+	snprintf(path, sizeof(path), "/api/cron/job/%s", key);
+	cJSON_Delete(page);
+	free(body);
+	ASSERT(http_delete_auth(gw_url(path), token, &status, &body) == 0 && status == 200);
+	free(body);
+	memcpy(id + 125, "xé", sizeof("xé"));
+	snprintf(json, sizeof(json), "{\"id\":\"%s\",\"schedule\":\"interval:86400\",\"message\":\"note\"}", id);
+	ASSERT(http_post_auth(gw_url("/api/cron"), token, json, &status, &body) == 0 && status == 400);
+	free(body);
+	return 0;
+}
+
+static int test_cron_preview_and_delivery(const char *token)
+{
+	char *body = NULL;
+	long status;
+	const char *schedule = "{\"schedule\":\"at:4070908800\"}";
+	ASSERT(http_post_auth(gw_url("/api/cron/preview"), token, schedule, &status, &body) == 0);
+	cJSON *result = cJSON_Parse(body);
+	ASSERT(status == 200 && cJSON_GetNumberValue(cJSON_GetObjectItem(result, "next_run")) == 4070908800.0);
+	cJSON_Delete(result);
+	free(body);
+	ASSERT(http_post_auth(gw_url("/api/cron/preview"), token, "{\"schedule\":\"invalid\"}", &status, &body) == 0);
+	ASSERT(status == 400);
+	free(body);
+	ASSERT(http_post_auth(gw_url("/api/cron"), token,
+		"{\"id\":\"qa-offline\",\"schedule\":\"at:4070908800\",\"channel\":\"telegram\","
+		"\"recipient\":\"-10012\",\"message\":\"reminder\"}", &status, &body) == 0 && status == 201);
+	free(body);
+	const char *states[] = { "waiting_for_channel", "paused" };
+	for (int i = 0; i < 2; i++) {
+		ASSERT(http_get_auth(gw_url("/api/cron/page"), token, &status, &body) == 0 && status == 200);
+		result = cJSON_Parse(body);
+		cJSON *jobs = cJSON_GetObjectItem(result, "jobs");
+		ASSERT(cJSON_GetArraySize(jobs) == 1);
+		cJSON *job = cJSON_GetArrayItem(jobs, 0);
+		cJSON *state = cJSON_GetObjectItem(job, "delivery_status");
+		ASSERT(cJSON_IsString(state) && strcmp(state->valuestring, states[i]) == 0);
+		cJSON_Delete(result);
+		free(body);
+		if (i == 0) {
+			ASSERT(http_post_auth(gw_url("/api/cron/qa-offline/toggle"), token, "{}", &status, &body) == 0 && status == 200);
+			free(body);
+		}
+	}
+	ASSERT(http_delete_auth(gw_url("/api/cron/qa-offline"), token, &status, &body) == 0 && status == 200);
+	free(body);
+	return 0;
+}
+
 static int test_api_cron_create_delete(const char *token)
 {
 	long code;
@@ -1436,6 +1585,98 @@ static int test_api_cron_toggle_post(const char *token)
 	ASSERT(r == 0);
 	ASSERT(code == 200);
 	free(body);
+	return 0;
+}
+
+static int test_webchat_accepts_escaped_text(const char *token)
+{
+	char text[32 * 1024 + 1];
+	memset(text, 1, sizeof(text) - 1);
+	text[sizeof(text) - 1] = '\0';
+	cJSON *request = cJSON_CreateObject();
+	ASSERT(request != NULL);
+	ASSERT(cJSON_AddStringToObject(request, "id", "00000000000000000000000000000001"));
+	ASSERT(cJSON_AddStringToObject(request, "text", text));
+	char *json = cJSON_PrintUnformatted(request);
+	cJSON_Delete(request);
+	ASSERT(json && strlen(json) > 65536);
+	long status;
+	char *body = NULL;
+	int posted = http_post_auth(gw_url("/api/chat"), token, json, &status, &body);
+	cJSON_free(json);
+	free(body);
+	ASSERT(posted == 0 && status == 200);
+
+	ASSERT(http_get_auth(gw_url("/api/chat"), token, &status, &body) == 0);
+	ASSERT(status == 200 && body);
+	cJSON *history = cJSON_Parse(body);
+	free(body);
+	const cJSON *turn = cJSON_GetArrayItem(history, 0);
+	const char *saved = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(turn, "text"));
+	int same = saved && strcmp(saved, text) == 0;
+	cJSON_Delete(history);
+	ASSERT(same);
+	return 0;
+}
+
+static int webchat_post_status(const char *token, unsigned int id, const char *message)
+{
+	char json[128];
+	char *body = NULL;
+	long status;
+	snprintf(json, sizeof(json), "{\"id\":\"%032x\",\"text\":\"%s\"}", id, message);
+	int rc = http_post_auth(gw_url("/api/chat"), token, json, &status, &body);
+	free(body);
+	return rc == 0 ? (int)status : -1;
+}
+
+static int test_webchat_backlog(const char *token, const char *db_path)
+{
+	sqlite3 *db = NULL;
+	ASSERT(sqlite3_open(db_path, &db) == SQLITE_OK);
+	ASSERT(sqlite3_busy_timeout(db, 3000) == SQLITE_OK);
+	const char *prepare =
+		"CREATE TRIGGER defer_chat_claim BEFORE UPDATE ON webchat_turns "
+		"WHEN old.state=0 AND new.state=1 BEGIN SELECT RAISE(ABORT, 'Pause queue'); END;"
+		"CREATE TABLE chat_test_observations(pending INTEGER);"
+		"CREATE TRIGGER start_cron_after_chat AFTER UPDATE ON webchat_turns "
+		"WHEN new.session='chat-test-fixture' AND new.request='1' AND new.state=2 "
+		"BEGIN INSERT INTO cron_jobs(id,schedule,message,channel,recipient,next_run) "
+		"VALUES('webchat-fair-cron','at:1','/status','cli','default',1); END;"
+		"CREATE TRIGGER observe_cron AFTER DELETE ON cron_jobs WHEN old.id='webchat-fair-cron' "
+		"BEGIN INSERT INTO chat_test_observations SELECT COUNT(*) FROM webchat_turns "
+		"WHERE session='chat-test-fixture' AND state=0; END;"
+		"WITH RECURSIVE turns(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM turns WHERE n<64) "
+		"INSERT INTO webchat_turns(session,request,text) "
+		"SELECT 'chat-test-fixture',CAST(n AS TEXT),'/status' FROM turns;";
+	ASSERT(webchat_post_status(token, 2, "/status") == 200);
+	ASSERT(sqlite3_exec(db, prepare, NULL, NULL, NULL) == SQLITE_OK);
+	int receipt = webchat_post_status(token, 2, "/status");
+	int conflict = webchat_post_status(token, 2, "/reset");
+	int capacity = webchat_post_status(token, 3, "/status");
+
+	ASSERT(sqlite3_exec(db, "DROP TRIGGER defer_chat_claim", NULL, NULL, NULL) == SQLITE_OK);
+	int pending = -1;
+	for (int attempt = 0; attempt < 60 && pending < 0; attempt++) {
+		sqlite3_stmt *check = NULL;
+		ASSERT(sqlite3_prepare_v2(db, "SELECT pending FROM chat_test_observations", -1, &check, NULL) == SQLITE_OK);
+		if (sqlite3_step(check) == SQLITE_ROW)
+			pending = sqlite3_column_int(check, 0);
+		ASSERT(sqlite3_finalize(check) == SQLITE_OK);
+		if (pending < 0)
+			nanosleep(&(const struct timespec){.tv_nsec = 50000000L}, NULL);
+	}
+
+	const char *cleanup =
+		"DELETE FROM webchat_turns WHERE session='chat-test-fixture';"
+		"DROP TRIGGER start_cron_after_chat; DROP TRIGGER observe_cron; DROP TABLE chat_test_observations;";
+	ASSERT(sqlite3_exec(db, cleanup, NULL, NULL, NULL) == SQLITE_OK);
+	ASSERT(sqlite3_close(db) == SQLITE_OK);
+	int retry = webchat_post_status(token, 3, "/status");
+	if (capacity != 503 || pending != 63)
+		fprintf(stderr, "WebChat capacity status = %d, queued when cron ran = %d\n", capacity, pending);
+	ASSERT(receipt == 200 && conflict == 409 && capacity == 503 && retry == 200);
+	ASSERT(pending == 63);
 	return 0;
 }
 
@@ -1699,6 +1940,49 @@ static int test_api_hardware_camera_deferred(const char *token)
 	return 0;
 }
 
+static pid_t start_gateway(const char *config_path)
+{
+	pid_t pid = fork();
+	if (pid < 0) {
+		fprintf(stderr, "test_gateway_http: fork failed\n");
+		return -1;
+	}
+	if (pid == 0) {
+		int devnull = open("/dev/null", O_WRONLY);
+		if (devnull >= 0) {
+			dup2(devnull, STDOUT_FILENO);
+			dup2(devnull, STDERR_FILENO);
+			close(devnull);
+		}
+		execl("./build/shellclaw", "shellclaw", "--config", config_path, (char *)NULL);
+		_exit(1);
+	}
+	return pid;
+}
+
+static int test_idle_shutdown(pid_t pid)
+{
+	const struct timespec delay = { .tv_sec = 0, .tv_nsec = 50000000L };
+	int status;
+
+	if (wait_for_health(40) == 0 && kill(pid, SIGTERM) == 0) {
+		for (int i = 0; i < 80; i++) {
+			pid_t result = waitpid(pid, &status, WNOHANG);
+			if (result == pid) {
+				ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+				return 0;
+			}
+			if (result < 0 && errno != EINTR)
+				break;
+			(void)nanosleep(&delay, NULL);
+		}
+	}
+	fprintf(stderr, "FAIL: idle gateway did not exit after SIGTERM\n");
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	(void)argc;
@@ -1749,26 +2033,20 @@ int main(int argc, char **argv)
 	fprintf(f, "[agent]\nmodel = \"test\"\n");
 	fprintf(f, "[providers]\nfallback_chain = [ \"stub\" ]\n");
 	fprintf(f, "[gateway]\nenabled = true\nhost = \"127.0.0.1\"\nport = %d\n", port);
+	fprintf(f, "[asap]\nagent_urn = \"urn:asap:agent:shellclaw-gateway-test\"\n");
 	fprintf(f, "[memory]\ndb_path = \"%s/.shellclaw/memory.db\"\n", g_test_home);
 	fprintf(f, "[skills]\ndir = \"%s\"\n", skills_dir);
 	fclose(f);
 	setenv("HOME", g_test_home, 1);
 	setenv("SHELLCLAW_TEST_MODE", "1", 1);
-	pid_t pid = fork();
-	if (pid < 0) {
-		fprintf(stderr, "test_gateway_http: fork failed\n");
+	pid_t pid = start_gateway(config_path);
+	if (pid < 0)
 		return 1;
-	}
-	if (pid == 0) {
-		int devnull = open("/dev/null", O_WRONLY);
-		if (devnull >= 0) {
-			dup2(devnull, STDOUT_FILENO);
-			dup2(devnull, STDERR_FILENO);
-			close(devnull);
-		}
-		execl("./build/shellclaw", "shellclaw", "--config", config_path, (char *)NULL);
-		_exit(1);
-	}
+	if (test_idle_shutdown(pid) != 0)
+		return 1;
+	pid = start_gateway(config_path);
+	if (pid < 0)
+		return 1;
 	char pairing_code[16] = {0};
 	if (wait_for_health(40) != 0) {
 		fprintf(stderr, "test_gateway_http: /health poll timeout on %s\n", g_base_url);
@@ -1889,9 +2167,20 @@ int main(int argc, char **argv)
 		}
 		if (test_api_memory(token) != 0) { fprintf(stderr, "test_api_memory failed\n"); failed++; }
 		if (test_api_cron_list(token) != 0) { fprintf(stderr, "test_api_cron_list failed\n"); failed++; }
+		if (test_cron_job_id_bytes(token) != 0) failed++;
+		if (test_cron_preview_and_delivery(token) != 0) failed++;
+		if (test_api_cron_pages(token) != 0) failed++;
 		if (test_api_cron_create_delete(token) != 0) { fprintf(stderr, "test_api_cron_create_delete failed\n"); failed++; }
 		if (test_api_cron_toggle_post(token) != 0) { fprintf(stderr, "test_api_cron_toggle_post failed\n"); failed++; }
 		if (test_api_sessions(token) != 0) { fprintf(stderr, "test_api_sessions failed\n"); failed++; }
+		if (test_webchat_accepts_escaped_text(token) != 0) {
+			fprintf(stderr, "test_webchat_accepts_escaped_text failed\n");
+			failed++;
+		}
+		if (test_webchat_backlog(token, db_path) != 0) {
+			fprintf(stderr, "test_webchat_backlog failed\n");
+			failed++;
+		}
 		if (test_api_asap_log(token) != 0) { fprintf(stderr, "test_api_asap_log failed\n"); failed++; }
 		if (test_api_hardware_board_get(token) != 0) {
 			fprintf(stderr, "test_api_hardware_board_get failed\n");
