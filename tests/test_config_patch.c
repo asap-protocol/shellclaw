@@ -87,6 +87,55 @@ static int test_patch_rejects_invalid_json(void)
 	return 0;
 }
 
+static int test_patch_final_gateway_line(const char *ending, int expected_port)
+{
+	char path[128];
+	char original[256];
+	char errbuf[256];
+	char *patched = NULL;
+	size_t patched_len = 0;
+	config_t *cfg = NULL;
+
+	snprintf(original, sizeof(original), "[agent]\nmodel = \"edge-model\"\n[gateway]%s", ending);
+	ASSERT(test_runner_mkstemp_path("shellclaw_test_config_patch", path, sizeof(path)) == 0);
+	ASSERT(write_toml(path, original) == 0);
+	ASSERT(config_patch_dashboard_json(path, "{\"gateway_host\":\"localhost\"}", &patched,
+	                                   &patched_len, errbuf, sizeof(errbuf)) == 0);
+	ASSERT(patched != NULL && patched_len == strlen(patched));
+	ASSERT(strncmp(patched, original, strlen(original)) == 0);
+	ASSERT(write_toml(path, patched) == 0);
+	free(patched);
+	ASSERT(config_load(path, &cfg, errbuf, sizeof(errbuf)) == 0);
+	ASSERT(strcmp(config_gateway_host(cfg), "localhost") == 0);
+	ASSERT(config_gateway_port(cfg) == expected_port);
+	ASSERT(strcmp(config_agent_model(cfg), "edge-model") == 0);
+	config_free(cfg);
+	remove(path);
+	return 0;
+}
+
+static int test_patch_rejects_empty_model(void)
+{
+	char path[128];
+	char errbuf[256];
+	char *patched = NULL;
+	size_t patched_len = 1;
+	config_t *cfg = NULL;
+
+	ASSERT(test_runner_mkstemp_path("shellclaw_test_config_patch", path, sizeof(path)) == 0);
+	ASSERT(write_toml(path, "[agent]\nmodel = \"edge-model\"\nmax_tokens = 1024\n") == 0);
+	ASSERT(config_patch_dashboard_json(path, "{\"model\":\"\",\"max_tokens\":2048}", &patched,
+	                                   &patched_len, errbuf, sizeof(errbuf)) != 0);
+	ASSERT(patched == NULL && patched_len == 0);
+	ASSERT(strstr(errbuf, "agent.model") != NULL);
+	ASSERT(config_load(path, &cfg, errbuf, sizeof(errbuf)) == 0);
+	ASSERT(strcmp(config_agent_model(cfg), "edge-model") == 0);
+	ASSERT(config_agent_max_tokens(cfg) == 1024);
+	config_free(cfg);
+	remove(path);
+	return 0;
+}
+
 static int test_patch_indented_key_and_commented_section(void)
 {
 	char path[128];
@@ -221,6 +270,22 @@ int main(void)
 	}
 	if (test_patch_rejects_invalid_json() != 0) {
 		fprintf(stderr, "test_patch_rejects_invalid_json failed\n");
+		failed++;
+	}
+	if (test_patch_final_gateway_line("\nport = 19000", 19000) != 0) {
+		fprintf(stderr, "test_patch_final_gateway_line failed after a value\n");
+		failed++;
+	}
+	if (test_patch_final_gateway_line("\nport = 19000\n# Keep this port", 19000) != 0) {
+		fprintf(stderr, "test_patch_final_gateway_line failed after a comment\n");
+		failed++;
+	}
+	if (test_patch_final_gateway_line("", 18789) != 0) {
+		fprintf(stderr, "test_patch_final_gateway_line failed after a section header\n");
+		failed++;
+	}
+	if (test_patch_rejects_empty_model() != 0) {
+		fprintf(stderr, "test_patch_rejects_empty_model failed\n");
 		failed++;
 	}
 	if (test_patch_creates_missing_section() != 0) {

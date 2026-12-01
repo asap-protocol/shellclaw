@@ -289,12 +289,14 @@ static int patch_key_line(char **content, size_t *len, size_t *cap, const char *
 	const char *sec_end;
 	const char *line;
 	size_t line_len;
-	char insert_line[512];
+	char insert_line[513];
+	char *replacement = insert_line + 1;
 	int n;
 	if (!content || !*content || !len || !cap || !section || !key || !line_value)
 		return -1;
-	n = snprintf(insert_line, sizeof(insert_line), "%s = %s\n", key, line_value);
-	if (n < 0 || (size_t)n >= sizeof(insert_line))
+	/* Reserve the first byte for a missing line break at the end of the file. */
+	n = snprintf(replacement, sizeof(insert_line) - 1, "%s = %s\n", key, line_value);
+	if (n < 0 || (size_t)n >= sizeof(insert_line) - 1)
 		return -1;
 	sec = find_section(*content, section);
 	if (!sec)
@@ -302,11 +304,16 @@ static int patch_key_line(char **content, size_t *len, size_t *cap, const char *
 	sec_end = section_end(sec);
 	line = find_key_line(sec, sec_end, key, &line_len);
 	if (!line) {
-		return splice_text(content, len, cap, (size_t)(sec_end - *content), 0,
-		                   insert_line, (size_t)n);
+		line = sec_end;
+		line_len = 0;
+		if (line > *content && line[-1] != '\n') {
+			insert_line[0] = '\n';
+			replacement = insert_line;
+			n++;
+		}
 	}
 	return splice_text(content, len, cap, (size_t)(line - *content), line_len,
-	                   insert_line, (size_t)n);
+	                   replacement, (size_t)n);
 }
 
 static int patch_string_field(char **content, size_t *len, size_t *cap, const char *section,
