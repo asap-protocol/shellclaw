@@ -105,11 +105,12 @@ Confirms the libgpiod backend opens and exercises a real device fd at least once
 ```bash
 sudo modprobe gpio-mockup gpio_mockup_ranges=-1,32
 ls /dev/gpiochip*   # expect a new mockup chip
-SHELLCLAW_BOARD=jetson make test_hardware_libgpiod
+make test_hardware_libgpiod
+SHELLCLAW_BOARD=jetson ./build/test_hardware_libgpiod
 sudo rmmod gpio-mockup
 ```
 
-**Verify:** `test_hardware_libgpiod` reports successful read/write/mode against the mockup chip (or skips I/O cleanly when mockup is absent).
+The test uses the mock chip at `/dev/gpiochip0`. A successful I/O test prints `gpio-mockup input and output passed`. A skip leaves the pre-tag I/O check pending.
 
 ### 2. Jetson on-device sign-off (known pending — not a merge gate)
 
