@@ -10,7 +10,9 @@ on:
     branches: [development, main]
     paths:
       - ".github/workflows/publish-manifest.yml"
+      - "Makefile"
       - "scripts/dump_manifest.sh"
+      - "src/core/version.h"
       - "src/asap/**"
       - "src/crypto/jcs.c"
       - "src/crypto/crypto.c"
@@ -130,7 +132,7 @@ jobs:
           test -s pages-dist/manifest.json
           : > pages-dist/.nojekyll
 
-      - name: Validate manifest JSON (optional)
+      - name: Verify the release manifest and tag
         run: |
           python3 -c "import json; json.load(open('pages-dist/manifest.json'))"
           pip3 install --quiet 'asap-protocol==2.5.0'
@@ -138,13 +140,17 @@ jobs:
           # (the prior `|| echo` / `if ...; then` patterns masked failures).
           python3 <<'PY'
           import json
+          import os
           import sys
           from asap.models.entities import Manifest
           from asap.crypto.signing import verify_manifest
           from asap.crypto.models import SignedManifest
           with open("pages-dist/manifest.json") as f:
               data = json.load(f)
-          Manifest.model_validate(data["manifest"])
+          manifest = Manifest.model_validate(data["manifest"])
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != f"v{manifest.version}":
+              sys.exit(f"Tag {tag} does not match manifest version {manifest.version}")
           print("inner manifest: Pydantic OK")
           sm = SignedManifest.model_validate(data)
           ok = verify_manifest(sm)
