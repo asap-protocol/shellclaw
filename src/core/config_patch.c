@@ -277,8 +277,7 @@ static int splice_text(char **content, size_t *len, size_t *cap, size_t off,
 	free(*content);
 	*content = next;
 	*len = off + insert_len + suffix_len;
-	if (*len + 1 > *cap)
-		*cap = *len + 1;
+	*cap = *len + 1;
 	return 0;
 }
 
